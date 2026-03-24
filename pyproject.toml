@@ -1,0 +1,10 @@
+[project]
+name = "mqtt2homekit"
+version = "0.1.0"
+description = "Connect MQTT sensors to Apple HomeKit"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "aiomqtt>=2.5.1",
+    "hap-python[qrcode]>=5.0.0",
+]
