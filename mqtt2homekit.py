@@ -6,7 +6,6 @@ import os
 import sys
 import signal
 import time
-from enum import Enum
 from typing import TypedDict, Any
 from pyhap.accessory import Accessory, Bridge
 from pyhap.accessory_driver import AccessoryDriver
