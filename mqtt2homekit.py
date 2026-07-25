@@ -94,7 +94,7 @@ class HomeKitSender:
         signal.signal(signal.SIGTERM, self.driver.signal_handler)
 
 class MqttReceiver:
-    def __init__(self, host:str, port:int, topic_list:list[str]):
+    def __init__(self, host: str, port: int, topic_list: list[str]) -> None:
         self.log = logging.getLogger("MqttReceiver")
         self.host = host
         self.port = port
@@ -103,53 +103,71 @@ class MqttReceiver:
             "devices": {}
         }
 
-    async def mqtt_receiver(self, actions:list[HomeKitSensorUpdater]):        
-        # Connect with uv managed environment (assuming running via 'uv run')
-        async with aiomqtt.Client(hostname=self.host, port=self.port) as client:
-            # Subscribe to topics for the two sensors
-            for topic in self.topic_list:
-                await client.subscribe(topic)
-            self.log.info(f"Connected to '{self.host}:{self.port}' and subscribed to {', '.join(self.topic_list)}")
+    async def mqtt_receiver(self, actions: list[HomeKitSensorUpdater]) -> None:
+        target_keys = {(a['device'], a['sensor'], a['measurement']) for a in actions}
+        target_devices = {a['device'] for a in actions}
 
-            async for message in client.messages:
-                topic = str(message.topic)
-                try:
-                    payload = message.payload.decode()
-                except UnicodeDecodeError:
-                    continue
-                
-                # Expected format: omu/<sensor_name>/<sub_sensor>/sensor/<metric>
-                parts = topic.split('/')
-                if len(parts) >= 5 and parts[0] == "omu":
-                    device  = parts[1]
-                    sensor  = parts[2]
-                    measurement = parts[4]
+        while True:
+            try:
+                async with aiomqtt.Client(hostname=self.host, port=self.port) as client:
+                    for topic in self.topic_list:
+                        await client.subscribe(topic)
+                    self.log.info(f"Connected to '{self.host}:{self.port}' and subscribed to {', '.join(self.topic_list)}")
 
-                    devices = [topic.split('/')[1] for topic in self.topic_list]                    
-                    if device in devices:
+                    async for message in client.messages:
+                        topic = str(message.topic)
                         try:
-                            value = float(payload)
-                        except ValueError:
-                            self.log.error(f"Invalid value for {topic}: {payload}")
+                            payload = message.payload.decode() if isinstance(message.payload, (bytes, bytearray)) else str(message.payload)
+                        except (UnicodeDecodeError, AttributeError):
                             continue
                         
-                        # Initialize structures if missing
-                        if device not in self.sensors_data['devices']:
-                            self.sensors_data['devices'][device] = {'sensors': {}}
-                        if sensor not in self.sensors_data['devices'][device]['sensors']:
-                            self.sensors_data['devices'][device]['sensors'][sensor] = {'measurements': {}}
-                        # Update and print
-                        cur_time = time.time()
-                        self.sensors_data['devices'][device]['sensors'][sensor]['measurements'][measurement] = {'metric': value, 'time': cur_time}
-                        
-                        for action in actions:
-                            if action['device'] == device and action['sensor'] == sensor and action['measurement'] == measurement:
-                                if cur_time - action['last_update'] > action['min_delay']:
-                                    self.log.info(f"Updating {device}/{sensor}/{measurement} to {value}")
-                                    action['action'](value)
-                                    action['last_update'] = cur_time
-                        # Print update in a structured way
-                        # print(f"[{device}] {sensor}/{measurement} = {value} @ {cur_time}")
+                        # Expected format: omu/<sensor_name>/<sub_sensor>/.../<metric>
+                        parts = topic.split('/')
+                        if len(parts) >= 5 and parts[0] == "omu":
+                            device = parts[1]
+                            sensor = parts[2]
+                            measurement = parts[4]
+
+                            if device in target_devices:
+                                is_target = (device, sensor, measurement) in target_keys
+                                try:
+                                    value = float(payload)
+                                except ValueError:
+                                    if is_target:
+                                        self.log.warning(f"Could not parse float value for configured sensor {topic}: {payload}")
+                                    else:
+                                        self.log.debug(f"Ignoring non-numeric payload for topic {topic}: {payload}")
+                                    continue
+                                
+                                # Initialize structures if missing
+                                if device not in self.sensors_data['devices']:
+                                    self.sensors_data['devices'][device] = {'sensors': {}}
+                                if sensor not in self.sensors_data['devices'][device]['sensors']:
+                                    self.sensors_data['devices'][device]['sensors'][sensor] = {'measurements': {}}
+                                
+                                cur_time = time.time()
+                                self.sensors_data['devices'][device]['sensors'][sensor]['measurements'][measurement] = {
+                                    'metric': value,
+                                    'time': cur_time
+                                }
+                                
+                                for action in actions:
+                                    if (action['device'] == device and 
+                                        action['sensor'] == sensor and 
+                                        action['measurement'] == measurement):
+                                        if cur_time - action['last_update'] > action['min_delay']:
+                                            self.log.info(f"Updating {device}/{sensor}/{measurement} to {value}")
+                                            action['action'](value)
+                                            action['last_update'] = cur_time
+            except aiomqtt.MqttError as exc:
+                self.log.error(f"MQTT connection error: {exc}. Retrying in 5 seconds...")
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                self.log.info("MQTT receiver shutting down...")
+                break
+            except Exception as exc:
+                self.log.error(f"Unexpected error in MQTT receiver: {exc}. Retrying in 5 seconds...")
+                await asyncio.sleep(5)
                 
 
 # Configure logging
