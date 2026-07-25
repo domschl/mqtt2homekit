@@ -87,11 +87,11 @@ class HomeKitSender:
         )
         self.bridge = Bridge(self.driver, config['bridge_name'])
 
-    def add_accessories(self, accessories:list[Accessory]):
+    def add_accessories(self, accessories: list[Accessory]):
         for accessory in accessories:
             self.bridge.add_accessory(accessory)
         self.driver.add_accessory(accessory=self.bridge)
-        signal.signal(signal.SIGTERM, self.driver.signal_handler)
+
 
 class MqttReceiver:
     def __init__(self, host: str, port: int, topic_list: list[str]) -> None:
@@ -121,12 +121,21 @@ class MqttReceiver:
                         except (UnicodeDecodeError, AttributeError):
                             continue
                         
-                        # Expected format: omu/<sensor_name>/<sub_sensor>/.../<metric>
+                        # Expected format:
+                        # omu/<device>/<sensor>/.../<metric>
+                        # blegate/<gateway>/<location>/sensor/<metric>
                         parts = topic.split('/')
-                        if len(parts) >= 5 and parts[0] == "omu":
-                            device = parts[1]
-                            sensor = parts[2]
-                            measurement = parts[4]
+                        if len(parts) >= 5:
+                            if parts[0] == "omu":
+                                device = parts[1]
+                                sensor = parts[2]
+                                measurement = parts[4]
+                            elif parts[0] == "blegate":
+                                device = parts[2]
+                                sensor = parts[1]
+                                measurement = parts[4]
+                            else:
+                                continue
 
                             if device in target_devices:
                                 is_target = (device, sensor, measurement) in target_keys
@@ -264,22 +273,44 @@ async def main():
             'action': acc.set_current_value
         })
     
-    logger.info(f"Starting HomeKit and MQTT tasks")
+    logger.info("Starting HomeKit and MQTT tasks")
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+
+    def stop_signal_handler() -> None:
+        logger.info("Termination signal received. Initiating graceful shutdown...")
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_signal_handler)
+        except NotImplementedError:
+            pass
+
     hk_task = asyncio.create_task(hks.driver.async_start())
     
     mr = MqttReceiver(config['mqtt']['host'], config['mqtt']['port'], config['mqtt']['topic_list'])
     mq_task = asyncio.create_task(mr.mqtt_receiver(actions))
     
     try:
-        await asyncio.gather(hk_task, mq_task)
+        await stop_event.wait()
     except asyncio.CancelledError:
-        logger.info("Shutting down...")
+        pass
+    finally:
+        logger.info("Shutting down MQTT receiver task...")
+        mq_task.cancel()
+        await asyncio.gather(mq_task, return_exceptions=True)
+
+        logger.info("Stopping HomeKit driver...")
         await hks.driver.async_stop()
+
+        hk_task.cancel()
+        await asyncio.gather(hk_task, return_exceptions=True)
+        logger.info("Shutdown complete.")
 
 if __name__ == "__main__":
 
     try:
         asyncio.run(main())
-    except KeyboardInterrupt:
-        print("\nShutdown requested...")
-        sys.exit(0)
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("Exited.")
